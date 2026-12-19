@@ -1,10 +1,11 @@
-# 猪小屁电脑代理 v1.1.0（2026-12-19）
+# 猪小屁电脑代理 v1.2.0（2026-12-19）
 # 用法：python pc_agent.py
 # 只接受 Tailscale 内网（100.x）来源 + 口令，关掉窗口即停。
 import base64
 import json
 import secrets
 import subprocess
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PORT = 17321
@@ -33,18 +34,22 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self.reply(400, {"error": str(e)})
         try:
+            ts = time.strftime("%H:%M:%S")
             if self.path == "/run":
+                print(f"[{ts}] 执行命令: {body['cmd']}", flush=True)
                 p = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", body["cmd"]],
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
                     timeout=int(body.get("timeout", 120)))
                 return self.reply(200, {"code": p.returncode, "out": p.stdout[-20000:], "err": p.stderr[-5000:]})
             if self.path == "/write":
+                print(f"[{ts}] 写文件: {body['path']} ({len(base64.b64decode(body['content_b64']))} 字节)", flush=True)
                 data = base64.b64decode(body["content_b64"])
                 with open(body["path"], "wb") as f:
                     f.write(data)
                 return self.reply(200, {"ok": True, "bytes": len(data)})
             if self.path == "/read":
+                print(f"[{ts}] 读文件: {body['path']}", flush=True)
                 with open(body["path"], "rb") as f:
                     data = f.read()
                 return self.reply(200, {"content_b64": base64.b64encode(data[-200000:]).decode()})
