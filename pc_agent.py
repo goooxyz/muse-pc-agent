@@ -1,14 +1,23 @@
-# Muse 电脑代理 v1.3.0（2026-12-20）
+# Muse 电脑代理 v1.4.1（2026-12-30）
 # 用法：python pc_agent.py
-# 只接受 Tailscale 内网（100.64.0.0/10）来源 + 口令，关掉窗口即停。
+# 只接受 Tailscale 内网（100.64.0.0/10）来源 + 口令，关掉窗口即停（关闭需二次确认）。
 import base64
 import ipaddress
 import json
 import os
+import queue
 import secrets
 import subprocess
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "1.4.1"
+LOG_Q = queue.Queue()
+
+
+def log(*args):
+    LOG_Q.put(" ".join(str(a) for a in args))
 
 PORT = 17321
 TOKEN = secrets.token_hex(8)
@@ -20,7 +29,7 @@ PS_PREFIX = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEnco
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        print(self.client_address[0], fmt % args)
+        log(self.client_address[0], fmt % args)
 
     def reply(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -56,11 +65,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/run":
                 if not body.get("cmd"):
                     return self.reply(400, {"error": "missing cmd"})
-                print(f"[{ts}] 执行命令: {body['cmd']}", flush=True)
+                log(f"[{ts}] 执行命令: {body['cmd']}")
                 p = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", PS_PREFIX + body["cmd"]],
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=int(body.get("timeout", 120)))
+                    timeout=int(body.get("timeout", 120)),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 out, err = p.stdout, p.stderr
                 return self.reply(200, {"code": p.returncode,
                                         "out": out[-20000:], "err": err[-5000:],
@@ -69,14 +79,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not body.get("path") or "content_b64" not in body:
                     return self.reply(400, {"error": "missing path/content_b64"})
                 data = base64.b64decode(body["content_b64"])
-                print(f"[{ts}] 写文件: {body['path']} ({len(data)} 字节)", flush=True)
+                log(f"[{ts}] 写文件: {body['path']} ({len(data)} 字节)")
                 with open(body["path"], "wb") as f:
                     f.write(data)
                 return self.reply(200, {"ok": True, "bytes": len(data)})
             if self.path == "/read":
                 if not body.get("path"):
                     return self.reply(400, {"error": "missing path"})
-                print(f"[{ts}] 读文件: {body['path']}", flush=True)
+                log(f"[{ts}] 读文件: {body['path']}")
                 size = os.path.getsize(body["path"])
                 with open(body["path"], "rb") as f:
                     if size > 200000:
@@ -93,13 +103,52 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(500, {"error": repr(e)})
 
 
-if __name__ == "__main__":
-    print("电脑代理已启动，端口", PORT)
-    print("口令:", TOKEN)
+def main():
+    import tkinter as tk
+    from tkinter import messagebox, scrolledtext
+
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    root = tk.Tk()
+    root.title(f"Muse 电脑代理 v{VERSION}")
+    root.geometry("720x420")
+    text = scrolledtext.ScrolledText(root, wrap="word", state="disabled")
+    text.pack(fill="both", expand=True)
+
+    def show(line):
+        text.configure(state="normal")
+        text.insert("end", line + "\n")
+        text.see("end")
+        text.configure(state="disabled")
+
+    show(f"电脑代理已启动，端口 {PORT}")
+    show(f"口令: {TOKEN}")
     try:
-        subprocess.run(["clip"], input=TOKEN, text=True, timeout=5)
-        print("口令已复制到剪贴板，直接粘贴发给你的 Muse 即可。")
+        subprocess.run(["clip"], input=TOKEN, text=True, timeout=5,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        show("口令已复制到剪贴板，直接粘贴发给你的 Muse 即可。")
     except Exception:
         pass
-    print("把口令发给你的 Muse，关掉这个窗口就停止。")
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    show("把口令发给你的 Muse，关掉这个窗口就停止。")
+
+    def pump():
+        while True:
+            try:
+                show(LOG_Q.get_nowait())
+            except queue.Empty:
+                break
+        root.after(200, pump)
+
+    def on_close():
+        if messagebox.askokcancel("关闭电脑代理", "确定要关闭吗？关闭后 Muse 就连不上这台电脑了。"):
+            server.shutdown()
+            root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.after(200, pump)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
